@@ -1,22 +1,12 @@
 'use client';
 
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { usePathname } from 'next/navigation';
 import Intercom from '@intercom/messenger-js-sdk';
 import { ENVIRONMENT } from '@/lib/config';
+import { extractTxFromPathname } from './IntercomChat.utils';
 
 const INTERCOM_API_BASE = 'https://api-iam.intercom.io';
-
-/**
- * Extracts the transaction identifier from GMP or transaction detail URLs.
- * Matches /gmp/<tx> and /transactions/<tx>.
- * Preserves the full identifier including any log-index suffix (e.g. 0xabc...-1)
- * so the data connector can resolve it as a messageId.
- */
-function extractTxFromPathname(pathname: string): string | null {
-  const match = pathname.match(/^\/(?:gmp|transactions)\/(.+)$/);
-  return match?.[1] ?? null;
-}
 
 /** Returns the Intercom messenger function, or undefined if not yet initialised. */
 function getMessenger(): ((...args: unknown[]) => void) | undefined {
@@ -27,43 +17,63 @@ function getMessenger(): ((...args: unknown[]) => void) | undefined {
 }
 
 /**
- * Boots the Intercom messenger and keeps latest_swap_tx_hash in sync with
- * the currently viewed transaction page so Fin AI can look it up without
- * asking the user.
+ * Sets latest_swap_tx_hash to the transaction on the given page, or empty,
+ * together with the network it belongs to. A hidden tab sends nothing, since
+ * it can still navigate, for example on a redirect.
+ */
+function sendTransactionHash(pathname: string): void {
+  if (document.visibilityState !== 'visible') return;
+  getMessenger()?.('update', {
+    latest_swap_tx_hash: extractTxFromPathname(pathname) ?? '',
+    axelar_environment: ENVIRONMENT,
+    axelar_app: 'axelarscan',
+  });
+}
+
+/**
+ * Boots the Intercom messenger and, while it is open, keeps
+ * latest_swap_tx_hash in sync with the transaction page in view so Fin can
+ * look it up without asking the user.
  */
 export function useIntercomChat(appId: string | undefined): void {
   const pathname = usePathname();
+  const isMessengerOpen = useRef(false);
 
-  // Boot once on mount with the active tx hash already set so Fin never
-  // reads a stale value from the anonymous visitor cookie.
-  // onShow is registered here (once) so it never captures a stale pathname
-  // closure — window.location.pathname is read at call time instead.
+  // Only a tab with the messenger open writes the hash and its network: the
+  // attributes belong to the contact, so a tab loading in the background would
+  // otherwise overwrite the one the user is chatting from. The callbacks are registered
+  // once and read window.location.pathname at call time.
   useEffect(() => {
     if (!appId) return;
     Intercom({
       app_id: appId,
       api_base: INTERCOM_API_BASE,
-      latest_swap_tx_hash:
-        extractTxFromPathname(window.location.pathname) ?? '',
-      axelar_environment: ENVIRONMENT,
       axelar_app: 'axelarscan',
     });
 
     getMessenger()?.('onShow', () => {
-      getMessenger()?.('update', {
-        latest_swap_tx_hash:
-          extractTxFromPathname(window.location.pathname) ?? '',
-        axelar_app: 'axelarscan',
-      });
+      isMessengerOpen.current = true;
+      sendTransactionHash(window.location.pathname);
     });
+
+    getMessenger()?.('onHide', () => {
+      isMessengerOpen.current = false;
+    });
+
+    // Another tab may have written its hash while this one was hidden.
+    const onVisibilityChange = () => {
+      if (!isMessengerOpen.current) return;
+      sendTransactionHash(window.location.pathname);
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () =>
+      document.removeEventListener('visibilitychange', onVisibilityChange);
   }, [appId]);
 
-  // On every route change, update the current path and active tx hash.
+  // Intercom throttles `update` after 20 calls in 30 minutes, so navigation
+  // sends the hash only while the messenger is open.
   useEffect(() => {
-    if (!appId) return;
-    getMessenger()?.('update', {
-      current_page_path: pathname,
-      latest_swap_tx_hash: extractTxFromPathname(pathname) ?? '',
-    });
+    if (!appId || !isMessengerOpen.current) return;
+    sendTransactionHash(pathname);
   }, [appId, pathname]);
 }
